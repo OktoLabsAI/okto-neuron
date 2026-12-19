@@ -1,5 +1,7 @@
 # Okto Neuron
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-oktolabsai-okto-neuron-9d5ce17b/badge.svg)](https://www.tensorblock.co/mcp/servers/github-oktolabsai-okto-neuron-9d5ce17b)
+
 > Okto Neuron by Okto Labs. Local-first knowledge graph memory for agents, with cited sources and an MCP server.
 
 Okto Neuron was developed under the working name **Marginalia**. Every release up to 0.2.0
