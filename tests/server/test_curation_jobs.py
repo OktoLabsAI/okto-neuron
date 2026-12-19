@@ -883,3 +883,98 @@ async def test_integrity_fence_allows_only_trust_root_rebuild(
     assert linked_item.outcome["quality"] == "complete"
     assert linked_item.outcome["cross_document_reconciliation"]["state"] == "failed"
     assert calls == ["rebuild"]
+
+
+@pytest.mark.asyncio
+async def test_drain_marks_running_job_error_when_worker_is_cancelled(tmp_path: Path) -> None:
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def runner(_state, _job):  # type: ignore[no-untyped-def]
+        entered.set()
+        release.wait(timeout=5.0)
+        return {"ok": True}
+
+    _jobs.register_runner("owned", runner, writes=False)
+    state = _state(tmp_path / "vault")
+    state.writer_lock = asyncio.Lock()
+    job = _jobs.submit(state, "owned")
+    task = state.curation_worker_task
+    assert task is not None
+
+    for _ in range(500):
+        if job.status == "running" and entered.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert job.status == "running"
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+
+    assert job.status == "error"
+    assert "interrupted" in (job.error or "").lower()
+    assert job.finished_at is not None
+    persisted = json.loads(_jobs.jobs_path(state).read_text(encoding="utf-8"))
+    saved = next(entry for entry in persisted["jobs"] if entry["id"] == job.id)
+    assert saved["status"] == "error"
+    assert "interrupted" in saved["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_rebuild_persists_recovery_marker_and_rehydrate_recovers(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    recovered: list[str] = []
+
+    def runner(_state, _job):  # type: ignore[no-untyped-def]
+        entered.set()
+        release.wait(timeout=5.0)
+        return {"ok": True}
+
+    def recover(_state, job):  # type: ignore[no-untyped-def]
+        recovered.append(job.id)
+        return "pre-swap recovery completed"
+
+    _jobs.register_runner("rebuild", runner, writes=True, interrupted_recovery=recover)
+    state = _state(tmp_path / "vault")
+    state.writer_lock = asyncio.Lock()
+    job = _jobs.submit(state, "rebuild")
+    task = state.curation_worker_task
+    assert task is not None
+
+    for _ in range(500):
+        if job.status == "running" and entered.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert job.status == "running"
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+
+    assert job.status == "error"
+    assert job.recovery_pending is True
+    persisted = json.loads(_jobs.jobs_path(state).read_text(encoding="utf-8"))
+    saved = next(entry for entry in persisted["jobs"] if entry["id"] == job.id)
+    assert saved["status"] == "error"
+    assert saved["recovery_pending"] is True
+
+    fresh = _state(tmp_path / "vault")
+    _jobs.rehydrate_jobs(fresh)
+
+    assert recovered == [job.id]
+    restored = fresh.curation_jobs[0]
+    assert restored.status == "error"
+    assert "pre-swap recovery completed" in (restored.error or "")
+    assert restored.recovery_pending is False
+    durable = json.loads(_jobs.jobs_path(fresh).read_text(encoding="utf-8"))
+    assert durable["jobs"][0]["recovery_pending"] is False
